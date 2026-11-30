@@ -72,6 +72,22 @@ class _HostOtaTabState extends State<HostOtaTab> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  static bool _shouldPreferCandidate(
+    BleDeviceItem existing,
+    BleDeviceItem candidate, {
+    required bool existingHasAdvName,
+    required bool candidateHasAdvName,
+  }) {
+    final candBoot = candidate.kind == DeviceKind.ota || candidate.kind == DeviceKind.dfu;
+    final existBoot = existing.kind == DeviceKind.ota || existing.kind == DeviceKind.dfu;
+    if (candBoot != existBoot) return candBoot;
+    if (candidateHasAdvName != existingHasAdvName) return candidateHasAdvName;
+    final candNamed = candidate.name != '(Unnamed Device)';
+    final existNamed = existing.name != '(Unnamed Device)';
+    if (candNamed != existNamed) return candNamed;
+    return true;
+  }
+
   Future<void> _toggleScan() async {
     if (_scanning) {
       await _stopScan();
@@ -99,23 +115,38 @@ class _HostOtaTabState extends State<HostOtaTab> {
 
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
       final map = <String, BleDeviceItem>{};
+      final hasAdvMap = <String, bool>{};
       for (final r in results) {
-        final name = r.advertisementData.advName.isNotEmpty
-            ? r.advertisementData.advName
-            : r.device.platformName;
+        final key = r.device.remoteId.str.toUpperCase();
+        final advName = r.advertisementData.advName.trim();
+        final name = advName.isNotEmpty ? advName : r.device.platformName.trim();
         final su = r.advertisementData.serviceUuids;
         final hasRelevantSvc = su.any(
           (u) => BleUuids.matches(u, BleUuids.svcOta) || BleUuids.matches(u, BleUuids.svcApp),
         );
-        if (name.trim().isEmpty && !hasRelevantSvc) continue;
+        if (name.isEmpty && !hasRelevantSvc) continue;
         final kind = BleUuids.classify(name, su);
-        map[r.device.remoteId.str] = BleDeviceItem(
+        final candidate = BleDeviceItem(
           device: r.device,
-          name: name.trim().isNotEmpty ? name.trim() : '(Unnamed Device)',
+          name: name.isNotEmpty
+              ? name
+              : (kind == DeviceKind.ota ? 'OTAOTA (0xFEE0)' : '(Unnamed Device)'),
           id: r.device.remoteId.str,
           rssi: r.rssi,
           kind: kind,
         );
+        final existing = map[key];
+        final candHasAdv = advName.isNotEmpty;
+        if (existing == null ||
+            _shouldPreferCandidate(
+              existing,
+              candidate,
+              existingHasAdvName: hasAdvMap[key] ?? false,
+              candidateHasAdvName: candHasAdv,
+            )) {
+          map[key] = candidate;
+          hasAdvMap[key] = candHasAdv;
+        }
       }
       final list = map.values.toList()
         ..sort((a, b) {
@@ -129,6 +160,12 @@ class _HostOtaTabState extends State<HostOtaTab> {
           _devices
             ..clear()
             ..addAll(list);
+          if (_selected != null) {
+            final match = map[_selected!.id.toUpperCase()];
+            if (match != null) {
+              _selected = match;
+            }
+          }
         });
       }
     });
@@ -236,6 +273,9 @@ class _HostOtaTabState extends State<HostOtaTab> {
               _detail = d;
             });
           }
+        },
+        onDeviceUpdate: (d) {
+          if (mounted) setState(() => _selected = d);
         },
         isCancelled: () => _cancelled,
       );

@@ -63,7 +63,9 @@ class BleUuids {
   static DeviceKind classify(String name, List<Guid> serviceUuids) {
     final up = name.trim().toUpperCase();
     final su = serviceUuids.map((g) => g.str128.toLowerCase()).toList();
-    if (up.startsWith('OTAOTA')) return DeviceKind.ota;
+    if (up.startsWith('OTAOTA') || su.any((u) => u.startsWith('0000fee0'))) {
+      return DeviceKind.ota;
+    }
     if (up.contains('NVISTI') ||
         up.contains('DFU') ||
         up.startsWith('AB-FIRE') ||
@@ -115,7 +117,16 @@ class BleConnectionHelper {
     }
   }
 
-  static Future<List<BluetoothService>> discoverSafe(BluetoothDevice d) async {
+  static Future<List<BluetoothService>> discoverSafe(
+    BluetoothDevice d, {
+    bool clearCache = false,
+  }) async {
+    if (Platform.isAndroid && clearCache) {
+      try {
+        await d.clearGattCache();
+        await Future.delayed(const Duration(milliseconds: 250));
+      } catch (_) {}
+    }
     return d.discoverServices(subscribeToServicesChanged: false);
   }
 

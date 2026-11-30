@@ -224,7 +224,7 @@ class DeviceScannerCard extends StatelessWidget {
                 separatorBuilder: (_, __) => const SizedBox(height: 6),
                 itemBuilder: (_, i) {
                   final d = devices[i];
-                  final isSel = selected?.id == d.id;
+                  final isSel = selected?.id.toUpperCase() == d.id.toUpperCase();
                   return InkWell(
                     borderRadius: BorderRadius.circular(10),
                     onTap: busy ? null : () => onSelect(d),

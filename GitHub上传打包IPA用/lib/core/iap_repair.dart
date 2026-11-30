@@ -28,10 +28,7 @@ class IapRepair {
 
   static bool isFullChip(Uint8List raw) {
     if (raw.length < iapOff + 4) return false;
-    return raw[0] == HostFirmware.jumpIapSig[0] &&
-        raw[1] == HostFirmware.jumpIapSig[1] &&
-        raw[2] == HostFirmware.jumpIapSig[2] &&
-        raw[3] == HostFirmware.jumpIapSig[3];
+    return HostFirmware.hasJumpIapSignature(raw);
   }
 
   static IapInspectInfo inspect(Uint8List raw) {
@@ -52,14 +49,8 @@ class IapRepair {
     final appSlice = Uint8List.sublistView(raw, HostFirmware.appStart, iapOff);
     final appCrc = Crc32.compute(appSlice);
 
-    final isNew = e[0] == HostFirmware.newIapEntry[0] &&
-        e[1] == HostFirmware.newIapEntry[1] &&
-        e[2] == HostFirmware.newIapEntry[2] &&
-        e[3] == HostFirmware.newIapEntry[3];
-    final isOld = e[0] == HostFirmware.oldIapEntry[0] &&
-        e[1] == HostFirmware.oldIapEntry[1] &&
-        e[2] == HostFirmware.oldIapEntry[2] &&
-        e[3] == HostFirmware.oldIapEntry[3];
+    final isNew = HostFirmware.isNewIapEntry(e);
+    final isOld = HostFirmware.isOldIapEntry(e);
 
     if (isNew) {
       return IapInspectInfo(

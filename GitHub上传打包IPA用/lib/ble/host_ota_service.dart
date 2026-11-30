@@ -79,6 +79,7 @@ class HostOtaService {
     required StageFn onStage,
     required ProgressFn onProgress,
     required CancelCheck isCancelled,
+    void Function(BleDeviceItem)? onDeviceUpdate,
   }) async {
     if (!fw.isInAppRegion) {
       throw Exception(
@@ -102,7 +103,14 @@ class HostOtaService {
 
     // 1) Connect and detect OTA vs normal APP mode
     onStage('Connecting to device...');
-    var (mtu, services) = await _openSessionWithRetry(target, onLog, isCancelled);
+    var (mtu, services, connectedDev) = await _openSessionWithRetry(
+      target,
+      onLog,
+      isCancelled,
+      clearCache: true,
+      wantHighMtu: true,
+    );
+    target = connectedDev;
     var otaChar = BleUuids.findChar(services, BleUuids.chrOta, serviceUuid: BleUuids.svcOta) ??
         BleUuids.findChar(services, BleUuids.chrOta);
     final app3Char = BleUuids.findChar(services, BleUuids.chrApp3, serviceUuid: BleUuids.svcApp) ??
@@ -119,7 +127,7 @@ class HostOtaService {
       }
       await BleConnectionHelper.disconnectClean(
         target,
-        settle: const Duration(milliseconds: 1500),
+        settle: const Duration(milliseconds: 2000),
       );
 
       onStage('Waiting for device to advertise in OTA mode...');
@@ -129,6 +137,7 @@ class HostOtaService {
         onLog: onLog,
         onStage: onStage,
         isCancelled: isCancelled,
+        onDeviceUpdate: onDeviceUpdate,
       );
       target = otaSession.device;
       mtu = otaSession.mtu;
@@ -223,7 +232,14 @@ class HostOtaService {
 
           BluetoothCharacteristic? recoveredChar;
           try {
-            final (rmtu, rservices) = await _openSessionWithRetry(target, onLog, isCancelled);
+            final (rmtu, rservices, rdev) = await _openSessionWithRetry(
+              BluetoothDevice.fromId(target.remoteId.str),
+              onLog,
+              isCancelled,
+              clearCache: true,
+              wantHighMtu: true,
+            );
+            target = rdev;
             recoveredChar =
                 BleUuids.findChar(rservices, BleUuids.chrOta, serviceUuid: BleUuids.svcOta) ??
                     BleUuids.findChar(rservices, BleUuids.chrOta);
@@ -251,6 +267,7 @@ class HostOtaService {
               onLog: onLog,
               onStage: onStage,
               isCancelled: isCancelled,
+              onDeviceUpdate: onDeviceUpdate,
             );
             target = otaSession.device;
             mtu = otaSession.mtu;
@@ -426,44 +443,50 @@ class HostOtaService {
     }
   }
 
-  static Future<(int mtu, List<BluetoothService> services)> _openSessionWithRetry(
+  static Future<(int mtu, List<BluetoothService> services, BluetoothDevice device)>
+      _openSessionWithRetry(
     BluetoothDevice dev,
     LogFn onLog,
-    CancelCheck isCancelled,
-  ) async {
+    CancelCheck isCancelled, {
+    bool clearCache = false,
+    bool wantHighMtu = true,
+  }) async {
     Object? lastErr;
+    BluetoothDevice cur = dev;
     for (int attempt = 1; attempt <= 3; attempt++) {
       if (isCancelled()) throw Exception('Cancelled by user');
       try {
         await BleConnectionHelper.connectClean(
-          dev,
+          cur,
           timeout: const Duration(seconds: 12),
           requestHighPriority: false,
         );
-        int mtu = await BleConnectionHelper.negotiateMtu(dev, desired: 247);
-        final services = await BleConnectionHelper.discoverSafe(dev);
-        // Let CH582 GAP connection-parameter negotiation (625 ms timer) and
-        // CoreBluetooth background discovery settle before 0x84/0x81.
-        await Future.delayed(const Duration(milliseconds: 600));
-        if (Platform.isAndroid) {
-          if (mtu < 100) {
-            mtu = await BleConnectionHelper.negotiateMtu(dev, desired: 247);
-          }
-        } else {
-          final live = dev.mtuNow;
-          if (live >= 23) mtu = live;
+        final services = await BleConnectionHelper.discoverSafe(cur, clearCache: clearCache);
+        // Let CH582 GAP connection-parameter negotiation and GATT discovery settle.
+        await Future.delayed(const Duration(milliseconds: 500));
+        final otaChar = BleUuids.findChar(services, BleUuids.chrOta, serviceUuid: BleUuids.svcOta) ??
+            BleUuids.findChar(services, BleUuids.chrOta);
+        int mtu = cur.mtuNow >= 23 ? cur.mtuNow : 23;
+        if (wantHighMtu && otaChar != null) {
+          mtu = await BleConnectionHelper.negotiateMtu(cur, desired: 247);
         }
-        return (mtu, services);
+        return (mtu, services, cur);
       } catch (e) {
         lastErr = e;
-        await BleConnectionHelper.disconnectClean(dev, settle: const Duration(milliseconds: 300));
+        await BleConnectionHelper.disconnectClean(cur, settle: const Duration(milliseconds: 300));
         if (attempt < 3) {
-          onLog('Connection attempt $attempt failed ($e), retrying...');
-          await Future.delayed(const Duration(milliseconds: 1200));
+          onLog('Connection attempt $attempt failed ($e), refreshing scan cache and retrying...');
+          try {
+            await FlutterBluePlus.startScan(timeout: const Duration(milliseconds: 1500));
+            await Future.delayed(const Duration(milliseconds: 1500));
+            await FlutterBluePlus.stopScan();
+          } catch (_) {}
+          cur = BluetoothDevice.fromId(cur.remoteId.str);
+          await Future.delayed(const Duration(milliseconds: 1500));
         }
       }
     }
-    throw Exception('Cannot connect to ${dev.remoteId.str}: $lastErr');
+    throw Exception('Cannot connect to ${cur.remoteId.str}: $lastErr');
   }
 
   static Future<
@@ -478,6 +501,7 @@ class HostOtaService {
     required LogFn onLog,
     required StageFn onStage,
     required CancelCheck isCancelled,
+    void Function(BleDeviceItem)? onDeviceUpdate,
   }) async {
     final deadline = DateTime.now().add(timeout);
     String lastErr = 'Device not found';
@@ -489,12 +513,14 @@ class HostOtaService {
 
       final scanStartedAt = DateTime.now();
       final completer = Completer<ScanResult?>();
+      ScanResult? otaMatch;
       ScanResult? otaFallback;
+      ScanResult? sameMacApp;
       StreamSubscription<List<ScanResult>>? sub;
 
       sub = FlutterBluePlus.scanResults.listen((results) {
-        // Ignore first 1200 ms to skip stale Android scan cache replays from before 0xFFE3
-        if (DateTime.now().difference(scanStartedAt).inMilliseconds < 1200) {
+        // Ignore first 800 ms to skip stale Android scan cache replays from before 0xFFE3
+        if (DateTime.now().difference(scanStartedAt).inMilliseconds < 800) {
           return;
         }
         for (final r in results) {
@@ -505,11 +531,13 @@ class HostOtaService {
           final isOtaName = name.toUpperCase().startsWith('OTAOTA');
           final hasOtaSvc = r.advertisementData.serviceUuids
               .any((u) => BleUuids.matches(u, BleUuids.svcOta));
-          if (isSameMac) {
+          if (isSameMac && (isOtaName || hasOtaSvc)) {
+            otaMatch = r;
             if (!completer.isCompleted) completer.complete(r);
             return;
-          }
-          if (isOtaName || hasOtaSvc) {
+          } else if (isSameMac) {
+            sameMacApp = r;
+          } else if (isOtaName || hasOtaSvc) {
             otaFallback ??= r;
           }
         }
@@ -517,9 +545,11 @@ class HostOtaService {
 
       ScanResult? result;
       try {
-        await FlutterBluePlus.startScan(timeout: const Duration(seconds: 6));
-        result = await completer.future
-            .timeout(const Duration(seconds: 6), onTimeout: () => otaFallback);
+        await FlutterBluePlus.startScan(timeout: const Duration(seconds: 4));
+        result = await completer.future.timeout(
+          const Duration(seconds: 4),
+          onTimeout: () => otaMatch ?? otaFallback ?? sameMacApp,
+        );
         await FlutterBluePlus.stopScan();
       } finally {
         await sub.cancel();
@@ -535,34 +565,71 @@ class HostOtaService {
       final nm = result.advertisementData.advName.isNotEmpty
           ? result.advertisementData.advName
           : dev.platformName;
+      final isOtaName = nm.toUpperCase().startsWith('OTAOTA');
       final hasOtaSvc = result.advertisementData.serviceUuids
           .any((u) => BleUuids.matches(u, BleUuids.svcOta));
 
-      if (nm.isNotEmpty && !nm.toUpperCase().startsWith('OTAOTA') && !hasOtaSvc) {
+      if (!isOtaName && !hasOtaSvc) {
         appSeen++;
-        onLog('Found $nm (not in OTA yet), still waiting... ($appSeen)');
-        if (appSeen >= 3) {
+        final displayNm = nm.trim().isNotEmpty ? nm.trim() : dev.remoteId.str;
+        onLog('Found $displayNm (not advertised as OTA yet), waiting... ($appSeen)');
+        if (appSeen >= 2) {
           appSeen = 0;
+          BluetoothDevice probeDev = BluetoothDevice.fromId(dev.remoteId.str);
           try {
-            final (mtu, services) = await _openSessionWithRetry(dev, onLog, isCancelled);
+            final (mtu0, services, connectedDev) = await _openSessionWithRetry(
+              probeDev,
+              onLog,
+              isCancelled,
+              clearCache: true,
+              wantHighMtu: false,
+            );
+            probeDev = connectedDev;
             final otaChar = BleUuids.findChar(services, BleUuids.chrOta, serviceUuid: BleUuids.svcOta) ??
                 BleUuids.findChar(services, BleUuids.chrOta);
             if (otaChar != null) {
-              onLog('Found OTA bootloader device: $nm');
-              return (device: dev, mtu: mtu, services: services, otaChar: otaChar);
+              int mtu = mtu0;
+              if (Platform.isAndroid) {
+                mtu = await BleConnectionHelper.negotiateMtu(probeDev, desired: 247);
+              }
+              final otaLabel = isOtaName ? nm.trim() : 'OTAOTA (0xFEE0)';
+              onDeviceUpdate?.call(
+                BleDeviceItem(
+                  device: probeDev,
+                  name: otaLabel,
+                  id: probeDev.remoteId.str,
+                  rssi: result.rssi,
+                  kind: DeviceKind.ota,
+                ),
+              );
+              onLog('Found OTA bootloader device via GATT probe: $otaLabel');
+              return (device: probeDev, mtu: mtu, services: services, otaChar: otaChar);
             }
             final app3 = BleUuids.findChar(services, BleUuids.chrApp3, serviceUuid: BleUuids.svcApp) ??
                 BleUuids.findChar(services, BleUuids.chrApp3);
             if (app3 != null) {
+              bounce++;
+              if (bounce >= 3) {
+                await BleConnectionHelper.disconnectClean(probeDev);
+                throw Exception(
+                  'The IAP bounced the device back to normal APP firmware ($bounce times in a row). '
+                  'This indicates the old 2024 IAP deadlock: use Full-Chip IAP Repair below to generate a repaired full-chip image and flash it over USB once.',
+                );
+              }
               try {
                 await app3.write([0x01], withoutResponse: false);
               } catch (_) {}
-              onLog('Still in APP mode, writing 0xFFE3 once more...');
+              onLog('Still in APP mode, writing 0xFFE3 once more... (attempt #$bounce)');
             }
-          } catch (_) {}
+          } catch (e) {
+            if (e.toString().contains('2024 IAP') || e.toString().contains('Cancelled')) {
+              rethrow;
+            }
+            lastErr = e.toString();
+          }
           await BleConnectionHelper.disconnectClean(
-            dev,
-            settle: const Duration(milliseconds: 1500),
+            probeDev,
+            settle: const Duration(milliseconds: 2000),
           );
         } else {
           await Future.delayed(const Duration(milliseconds: 600));
@@ -570,15 +637,41 @@ class HostOtaService {
         continue;
       }
 
+      BluetoothDevice connDev = BluetoothDevice.fromId(dev.remoteId.str);
+      final label = nm.trim().isNotEmpty ? nm.trim() : 'OTAOTA (0xFEE0)';
+      onDeviceUpdate?.call(
+        BleDeviceItem(
+          device: connDev,
+          name: label,
+          id: connDev.remoteId.str,
+          rssi: result.rssi,
+          kind: DeviceKind.ota,
+        ),
+      );
       onStage('Connecting to OTA bootloader...');
       try {
-        final (mtu, services) = await _openSessionWithRetry(dev, onLog, isCancelled);
+        final (mtu, services, connectedDev) = await _openSessionWithRetry(
+          connDev,
+          onLog,
+          isCancelled,
+          clearCache: true,
+          wantHighMtu: true,
+        );
+        connDev = connectedDev;
         final otaChar = BleUuids.findChar(services, BleUuids.chrOta, serviceUuid: BleUuids.svcOta) ??
             BleUuids.findChar(services, BleUuids.chrOta);
         if (otaChar != null) {
-          final label = nm.isNotEmpty ? nm : dev.remoteId.str;
+          onDeviceUpdate?.call(
+            BleDeviceItem(
+              device: connDev,
+              name: label,
+              id: connDev.remoteId.str,
+              rssi: result.rssi,
+              kind: DeviceKind.ota,
+            ),
+          );
           onLog('Found OTA bootloader device: $label');
-          return (device: dev, mtu: mtu, services: services, otaChar: otaChar);
+          return (device: connDev, mtu: mtu, services: services, otaChar: otaChar);
         }
 
         final app3 = BleUuids.findChar(services, BleUuids.chrApp3, serviceUuid: BleUuids.svcApp) ??
@@ -586,7 +679,7 @@ class HostOtaService {
         if (app3 != null) {
           bounce++;
           if (bounce >= 2) {
-            await BleConnectionHelper.disconnectClean(dev);
+            await BleConnectionHelper.disconnectClean(connDev);
             throw Exception(
               'The IAP bounced the device back to normal APP firmware ($bounce times in a row). '
               'This indicates the old 2024 IAP deadlock: use Full-Chip IAP Repair below to generate a repaired full-chip image and flash it over USB once.',
@@ -599,8 +692,8 @@ class HostOtaService {
         }
         lastErr = 'Connected to normal firmware, reboot not finished';
         await BleConnectionHelper.disconnectClean(
-          dev,
-          settle: const Duration(milliseconds: 800),
+          connDev,
+          settle: const Duration(milliseconds: 2000),
         );
       } catch (e) {
         if (e.toString().contains('2024 IAP') || e.toString().contains('Cancelled')) {
@@ -608,7 +701,7 @@ class HostOtaService {
         }
         lastErr = e.toString();
         await BleConnectionHelper.disconnectClean(
-          dev,
+          connDev,
           settle: const Duration(milliseconds: 500),
         );
       }

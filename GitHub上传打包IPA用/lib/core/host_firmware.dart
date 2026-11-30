@@ -6,8 +6,28 @@ class HostFirmware {
   static const int appStart = 0x1000;
   static const int appLimit = 0x3C000;
   static const List<int> jumpIapSig = [0x6F, 0xC0, 0x03, 0x00];
-  static const List<int> newIapEntry = [0x6F, 0x00, 0x40, 0x7B];
+  static const List<int> jumpIapSigNeon = [0xB7, 0x12, 0x00, 0x40];
+  static const List<List<int>> jumpIapSigs = [jumpIapSig, jumpIapSigNeon];
+  static const List<int> newIapEntry = [0x6F, 0x00, 0x00, 0x7C];
+  static const List<int> compatNewIapEntry = [0x6F, 0x00, 0x40, 0x7B];
+  static const List<List<int>> newIapEntries = [newIapEntry, compatNewIapEntry];
   static const List<int> oldIapEntry = [0x6F, 0x00, 0xC0, 0x76];
+
+  static bool _matches4(List<int> buf, int offset, List<int> sig) =>
+      buf.length >= offset + 4 &&
+      buf[offset] == sig[0] &&
+      buf[offset + 1] == sig[1] &&
+      buf[offset + 2] == sig[2] &&
+      buf[offset + 3] == sig[3];
+
+  static bool hasJumpIapSignature(Uint8List raw) =>
+      jumpIapSigs.any((sig) => _matches4(raw, 0, sig));
+
+  static bool isNewIapEntry(List<int> entry4) =>
+      newIapEntries.any((sig) => _matches4(entry4, 0, sig));
+
+  static bool isOldIapEntry(List<int> entry4) =>
+      _matches4(entry4, 0, oldIapEntry);
 
   final String name;
   final int base;
@@ -56,11 +76,7 @@ class HostFirmware {
   }
 
   static bool isFullChipImage(Uint8List raw) {
-    if (raw.length >= 4 &&
-        raw[0] == jumpIapSig[0] &&
-        raw[1] == jumpIapSig[1] &&
-        raw[2] == jumpIapSig[2] &&
-        raw[3] == jumpIapSig[3]) {
+    if (hasJumpIapSignature(raw)) {
       return true;
     }
     if (raw.length >= appLimit) return true;
@@ -92,16 +108,10 @@ class HostFirmware {
     }
     final e = fullChip.sublist(appLimit, appLimit + 4);
     final hex = e.map((b) => b.toRadixString(16).toUpperCase().padLeft(2, '0')).join(' ');
-    if (e[0] == newIapEntry[0] &&
-        e[1] == newIapEntry[1] &&
-        e[2] == newIapEntry[2] &&
-        e[3] == newIapEntry[3]) {
+    if (isNewIapEntry(e)) {
       return ('Full-chip image carries the new IAP ($hex, matching ✓)', false);
     }
-    if (e[0] == oldIapEntry[0] &&
-        e[1] == oldIapEntry[1] &&
-        e[2] == oldIapEntry[2] &&
-        e[3] == oldIapEntry[3]) {
+    if (isOldIapEntry(e)) {
       return (
         '⚠ Full-chip image carries the old 2024 IAP ($hex) — OTA never writes this region, '
             'but flashing it over USB reverts the device to "cannot enter OTA"; repair it below first',
