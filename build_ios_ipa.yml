@@ -41,11 +41,11 @@ jobs:
           mkdir -p build/ipa/Payload
           cp -R build/ios/iphoneos/Runner.app build/ipa/Payload/
           cd build/ipa
-          zip -r -9 "$GITHUB_WORKSPACE/TangoInnos_OTA_v2.0.4_unsigned.ipa" Payload
-          ls -lh "$GITHUB_WORKSPACE/TangoInnos_OTA_v2.0.4_unsigned.ipa"
+          zip -r -9 "$GITHUB_WORKSPACE/TangoInnos_OTA_v2.0.5_unsigned.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/TangoInnos_OTA_v2.0.5_unsigned.ipa"
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TangoInnos_OTA_v2.0.4_unsigned_ipa
-          path: TangoInnos_OTA_v2.0.4_unsigned.ipa
+          name: TangoInnos_OTA_v2.0.5_unsigned_ipa
+          path: TangoInnos_OTA_v2.0.5_unsigned.ipa
